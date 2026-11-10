@@ -14,14 +14,14 @@ import { createServer as createViteServer } from "vite";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const { values: args } = parseArgs({ options: {
   "media-dir": { type: "string" }, output: { type: "string" }, "browser-executable": { type: "string" },
-  scenarios: { type: "string", default: "seek,legacy,stall,lifecycle,mms" }, help: { type: "boolean" },
+  scenarios: { type: "string", default: "seek,legacy,stall,lifecycle,mms,quality" }, help: { type: "boolean" },
 } });
 if (args.help) {
-  console.log("pnpm test:playback [--media-dir DIR] [--output NEW_DIR] [--browser-executable PATH] [--scenarios seek,legacy,stall,lifecycle,mms]");
+  console.log("pnpm test:playback [--media-dir DIR] [--output NEW_DIR] [--browser-executable PATH] [--scenarios seek,legacy,stall,lifecycle,mms,quality]");
   process.exit(0);
 }
 const scenarios = args.scenarios.split(",");
-assert(scenarios.length && scenarios.every(s => ["seek", "legacy", "stall", "lifecycle", "mms"].includes(s)), "Unknown scenario");
+assert(scenarios.length && scenarios.every(s => ["seek", "legacy", "stall", "lifecycle", "mms", "quality"].includes(s)), "Unknown scenario");
 const output = resolve(args.output || join(root, "test-results", "playback", new Date().toISOString().replace(/[:.]/g, "-")));
 await mkdir(dirname(output), { recursive: true });
 await mkdir(output); // Refuse to overwrite artifacts from an earlier run.
@@ -34,6 +34,10 @@ const requests = new Set();
 async function serveMedia(dir) {
   const manifest = await readFile(join(dir, "list.m3u8"), "utf8");
   assert(manifest.startsWith("#EXTM3U") && manifest.includes("#EXT-X-ENDLIST"), "Expected a local VOD HLS fixture");
+  const proxyUrl = (route, path) => `http://hg.localhost/${route}?u=${encodeURIComponent(`https://media.fixture.invalid/${path}`)}`;
+  const variants = ["#EXTM3U", "#EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=320x180", proxyUrl("hls", "low.m3u8"),
+    "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360", proxyUrl("hls", "high.m3u8"), ""].join("\n");
+  const playlist = manifest.split("\n").map(line => !line || line.startsWith("#") ? line : proxyUrl("seg", line.trim())).join("\n");
   const server = createHttpServer(async (req, res) => {
     const started = performance.now(), request = ++nextRequest;
     const url = new URL(req.url, "http://localhost");
@@ -42,8 +46,8 @@ async function serveMedia(dir) {
     try {
       let body, kind;
       if (url.pathname === "/hls") {
-        body = Buffer.from(manifest.split("\n").map(line => !line || line.startsWith("#") ? line :
-          `http://hg.localhost/seg?u=${encodeURIComponent(`https://media.fixture.invalid/${line.trim()}`)}`).join("\n"));
+        const name = basename(new URL(url.searchParams.get("u")).pathname);
+        body = Buffer.from(name === "multi.m3u8" ? variants : playlist);
         kind = "application/vnd.apple.mpegurl";
       } else if (url.pathname === "/seg") {
         fragment = basename(new URL(url.searchParams.get("u")).pathname);
@@ -77,6 +81,43 @@ async function clickProgress(page, fraction) {
 async function loadPlayer(page, legacy = false, extra = "") {
   await page.goto(`${report.ui}/tests/player-seek.html?diagnostics=1&proxy=${encodeURIComponent(report.media)}${legacy ? "&legacy=1" : ""}${extra}`);
   await page.waitForFunction(() => document.querySelector("video")?.currentTime > 1);
+}
+async function qualityChecks(page) {
+  const menu = page.getByRole("combobox", { name: "清晰度" });
+  const engine = () => page.evaluate(() => window.playerSeekFixture.engineState());
+  for (const legacy of [false, true]) {
+    await loadPlayer(page, legacy, "&quality=1");
+    assert.deepEqual(await menu.locator("option").allTextContents(), ["自动", "180p", "360p"]);
+    assert.equal(await menu.inputValue(), "-1");
+    assert.equal((await engine()).manualLevel, -1);
+
+    await menu.selectOption({ label: "180p" });
+    assert.equal((await engine()).manualLevel, 0);
+    await page.waitForFunction(() => window.playerSeekFixture.engineState().currentLevel === 0);
+    const before = await page.locator("video").evaluate(video => video.currentTime);
+    await menu.selectOption({ label: "360p" });
+    await page.waitForFunction(() => window.playerSeekFixture.engineState().currentLevel === 1);
+    assert.equal((await engine()).manualLevel, 1);
+    assert(await page.locator("video").evaluate(video => video.currentTime) >= before - 0.25, "Switching must preserve playhead");
+    await menu.selectOption({ label: "自动" });
+    assert.equal((await engine()).manualLevel, -1);
+
+    await menu.selectOption({ label: "180p" });
+    await menu.blur();
+    if (legacy) await page.getByRole("button", { name: "切换测试视频" }).click();
+    else await page.keyboard.press("ArrowDown");
+    await page.waitForFunction(() => window.playerSeekFixture.engineState().levels === 1);
+    assert.equal(await menu.count(), 0, "Single-level video must not show a selector");
+    assert.equal((await engine()).manualLevel, -1, "A new source must start in auto mode");
+  }
+  await page.addInitScript(() => Object.defineProperty(navigator, "userAgent", { value: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)" }));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await loadPlayer(page, false, "&quality=1");
+  assert(await menu.isVisible(), "Mobile feed must show the quality selector");
+  assert.equal(await menu.inputValue(), "-1");
+  await menu.selectOption({ label: "360p" });
+  assert.equal((await engine()).manualLevel, 1);
+  return { feed: true, legacy: true, mobile_layout: true, levels: 2, source_reset: true };
 }
 async function seekChecks(page, legacy) {
   await loadPlayer(page, legacy);
@@ -312,7 +353,7 @@ try {
     const result = { name, status: "running", started: new Date().toISOString() }; report.cases.push(result);
     let deadline;
     try {
-      const action = name === "seek" || name === "legacy" ? seekChecks(page, name === "legacy") : name === "stall" ? stallCheck(page) : name === "mms" ? managedMediaCheck(page) : lifecycleCheck(page);
+      const action = name === "seek" || name === "legacy" ? seekChecks(page, name === "legacy") : name === "stall" ? stallCheck(page) : name === "mms" ? managedMediaCheck(page) : name === "quality" ? qualityChecks(page) : lifecycleCheck(page);
       result.metrics = await Promise.race([action, new Promise((_, reject) => { deadline = setTimeout(() => reject(new Error("Scenario exceeded 45 seconds")), 45000); })]);
       assert.deepEqual(pageErrors, [], "Browser script errors");
       assert.deepEqual(externalRequests, [], "Unexpected external network requests");

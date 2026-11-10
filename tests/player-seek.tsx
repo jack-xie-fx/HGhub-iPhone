@@ -29,12 +29,16 @@ const fixture = {
   rejectLoggingSave: false,
   pauseBuffering: () => testHls?.pauseBuffering(),
   resumeBuffering: () => testHls?.resumeBuffering(),
-  engineState: () => ({ loading: testHls?.loadingEnabled, buffering: testHls?.bufferingEnabled, levels: testHls?.levels.length }),
+  engineState: () => ({ loading: testHls?.loadingEnabled, buffering: testHls?.bufferingEnabled, levels: testHls?.levels.length,
+    manualLevel: testHls?.manualLevel, currentLevel: testHls?.currentLevel }),
 };
 let testHls: Hls | undefined;
 const diagnosticTest = new URLSearchParams(location.search).has("diagnostics");
 const legacyTest = new URLSearchParams(location.search).has("legacy");
 const initiallyInactive = new URLSearchParams(location.search).has("inactive");
+const qualityTest = new URLSearchParams(location.search).has("quality");
+const singleSource = "https://media.fixture.invalid/list.m3u8";
+const multiSource = "https://media.fixture.invalid/multi.m3u8";
 if (diagnosticTest) {
   // Test-only handle: exercise the real engine's public API without rewriting production modules.
   const attach = Hls.prototype.attachMedia;
@@ -61,9 +65,9 @@ document.addEventListener("seeking", (e) => {
 }, true);
 window.addEventListener("error", (e) => fixture.errors.push(e.message));
 api.boot = async () => ({ user: null, logged_in: false, base: "https://fixture.invalid", strict_security: true });
-api.play = async () => ({ id: 991, ep_num: 1, title: "Seek fixture", duration: 90, video_url: "https://media.fixture.invalid/list.m3u8" });
-api.video = async () => ({
-  id: 991, title: "Seek fixture", description: "", cover: "", tags: [], score: 0,
+api.play = async (id) => ({ id, ep_num: 1, title: "Seek fixture", duration: 90, video_url: qualityTest && id === 991 ? multiSource : singleSource });
+api.video = async (id) => ({
+  id, title: "Seek fixture", description: "", cover: "", tags: [], score: 0,
   episode_count: 1, total_episodes: 1,
   episodes: [{ ep_num: 1, title: "one", duration: 90, status: 1 }],
   counts: { like: 0, collect: 0, comment: 0, hot: 0 },
@@ -72,14 +76,16 @@ api.video = async () => ({
 function Fixture() {
   const [active, setActive] = useState(!initiallyInactive);
   const [settings, setSettings] = useState(false);
+  const [source, setSource] = useState(qualityTest ? multiSource : singleSource);
   fixture.setActive = setActive;
   return <AppProvider>
-    <div style={{ position: "relative", width: 900, height: 540 }}>
+    <div style={{ position: "relative", width: "min(900px, 100%)", height: 540 }}>
       {legacyTest
-        ? <Player src="https://media.fixture.invalid/list.m3u8" autoPlay active={active} className="w-full h-full" diagnosticContext={{ video_id: 991, active }} />
-        : <Feed videoIds={[991]} mode="home" active={active} bottomInset={0} />}
+        ? <Player src={source} autoPlay active={active} className="w-full h-full" diagnosticContext={{ video_id: 991, active }} />
+        : <Feed videoIds={qualityTest ? [991, 992] : [991]} mode="home" active={active} bottomInset={0} />}
     </div>
     <button onClick={() => setActive((v) => !v)}>切换播放页激活状态</button>
+    {qualityTest && legacyTest && <button onClick={() => setSource(s => s === multiSource ? singleSource : multiSource)}>切换测试视频</button>}
     {diagnosticTest && <button onClick={() => setSettings(v => !v)}>诊断设置</button>}
     {settings && <div style={{ position: "relative", width: 900, height: 700 }}><Settings onBack={() => setSettings(false)} wide /></div>}
   </AppProvider>;
@@ -104,7 +110,7 @@ async function checkIdleSeekTarget() {
   }
   throw new Error("等待播放或控制条隐藏超时");
 }
-if (!legacyTest && !initiallyInactive) void checkIdleSeekTarget().catch((error) => {
+if (!legacyTest && !initiallyInactive && !qualityTest) void checkIdleSeekTarget().catch((error) => {
   fixture.errors.push(String(error));
   document.querySelector("#results")!.textContent = JSON.stringify({ passed: 0, failed: 1, error: String(error) });
 });

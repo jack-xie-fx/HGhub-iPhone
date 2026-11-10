@@ -3,6 +3,7 @@ import Hls from "hls.js";
 import { isLocalMedia, platform, playlist } from "../api";
 import { mediaResource, observeHls, usePlayerDiagnostics } from "../playbackDiagnostics";
 import { usePlaybackActivity } from "../usePlaybackActivity";
+import { observeHlsQuality, type PlaybackQuality } from "../hlsQuality";
 
 export type VideoHandle = {
   el: () => HTMLVideoElement | null;
@@ -42,6 +43,7 @@ type Props = {
   onWaiting?: () => void;
   onEnded?: () => void;
   onError?: (msg: string) => void;
+  onQualityChange?: (quality: PlaybackQuality | null) => void;
   onClick?: () => void;
   className?: string;
 };
@@ -51,7 +53,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   { src, poster, autoPlay = true, active = true, diagnosticContext = {}, muted = false, loop = false, fit = "contain",
     scale = 1, panX = 0, panY = 0, isGesturing = false,
     volume = 1, rate = 1,
-    onTime, onDuration, onSize, onPlaying, onPause, onWaiting, onEnded, onError, onClick, className = "" },
+    onTime, onDuration, onSize, onPlaying, onPause, onWaiting, onEnded, onError, onQualityChange, onClick, className = "" },
   ref,
 ) {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -210,6 +212,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       });
       hlsRef.current = hls;
       observeHls(hls, trace);
+      if (onQualityChange) observeHlsQuality(hls, onQualityChange);
       hls.loadSource(url);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {

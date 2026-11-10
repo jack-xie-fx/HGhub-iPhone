@@ -1,7 +1,7 @@
 //! 不可信目标的连接策略。FakeIP 是明确例外，不能把它当作普通私网拒绝。
 use once_cell::sync::Lazy;
 use serde_json::{json, Value};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
@@ -88,11 +88,15 @@ fn is_internal_webview_host(name: &str) -> bool {
     )
 }
 
+fn is_ipv4_fake_ip(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets(), [198, 18 | 19, ..])
+}
+
 pub fn allowed_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             let [a, b, c, _] = ip.octets();
-            if a == 198 && (b == 18 || b == 19) {
+            if is_ipv4_fake_ip(ip) {
                 return true;
             }
             !(a == 0
@@ -176,7 +180,7 @@ pub fn check_addresses_with_mode(addrs: &[SocketAddr], strict: bool) -> Result<(
         return Err("目标没有可用的 DNS 地址".into());
     }
     if strict {
-        // 混合公私网答案整体拒绝，不能让连接器回退到私网地址。
+        // 拒绝剩余的受限地址，不能让连接器回退到私网地址。
         for addr in addrs {
             check_ip(addr.ip())?;
         }
@@ -189,6 +193,16 @@ pub fn check_addresses_with_mode(addrs: &[SocketAddr], strict: bool) -> Result<(
 /// 而同一网络下浏览器走 IPv6 一切正常。
 fn sort_ipv6_first(addrs: &mut [SocketAddr]) {
     addrs.sort_unstable_by_key(|addr| (addr.is_ipv4(), *addr));
+}
+
+fn validate_resolved_addresses(addrs: &mut Vec<SocketAddr>, strict: bool) -> Result<(), String> {
+    // 双栈 FakeIP 的 IPv6 合成地址只能丢弃，连接时使用已获准的 IPv4 FakeIP。
+    if strict && addrs.iter().any(|addr| matches!(addr.ip(), IpAddr::V4(ip) if is_ipv4_fake_ip(ip))) {
+        addrs.retain(|addr| {
+            !matches!(addr.ip(), IpAddr::V6(ip) if ip.segments()[..3] == [0x2001, 2, 0])
+        });
+    }
+    check_addresses_with_mode(addrs, strict)
 }
 
 pub async fn resolve_target(url: &Url, strict: bool) -> Result<Vec<SocketAddr>, String> {
@@ -207,7 +221,7 @@ pub async fn resolve_target(url: &Url, strict: bool) -> Result<Vec<SocketAddr>, 
     };
     sort_ipv6_first(&mut addrs);
     addrs.dedup();
-    check_addresses_with_mode(&addrs, strict)?;
+    validate_resolved_addresses(&mut addrs, strict)?;
     Ok(addrs)
 }
 
@@ -366,6 +380,29 @@ mod tests {
             redirect_target(&current, "/next").unwrap().as_str(),
             "https://example.com/next"
         );
+    }
+
+    #[test]
+    fn dual_stack_fakeip_uses_only_the_allowed_connection_addresses() {
+        let fake_v4 = "198.18.0.166:443".parse().unwrap();
+        let fake_v6 = "[2001:2::a5]:443".parse().unwrap();
+        let public_v4 = "1.1.1.1:443".parse().unwrap();
+        let private_v4 = "192.168.1.1:443".parse().unwrap();
+        let adjacent_v6 = "[2001:2:1::a5]:443".parse().unwrap();
+
+        let mut paired = vec![fake_v6, fake_v4];
+        assert!(validate_resolved_addresses(&mut paired, true).is_ok());
+        assert_eq!(paired, [fake_v4]);
+
+        for mut addresses in [
+            vec![fake_v6],
+            vec![fake_v6, public_v4],
+            vec![fake_v6, fake_v4, private_v4],
+            vec![fake_v4, adjacent_v6],
+        ] {
+            assert!(validate_resolved_addresses(&mut addresses, true).is_err());
+        }
+        assert!(parse_target("https://[2001:2::a5]/").is_err());
     }
 
     #[test]
