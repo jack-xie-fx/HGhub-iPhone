@@ -3,8 +3,8 @@ name: Build iOS IPA
 on:
   workflow_dispatch:
   push:
-    branches: ["main"]
-    tags: ["v*"]
+    branches: ["codex/iphone-test"]
+    paths: [".github/workflows/build-ios.yml"]
 
 jobs:
   ios:
